@@ -1,0 +1,20 @@
+[Unit]
+Description=Open Design host folder dialog (bridges the containerised daemon's zenity call to the desktop)
+Documentation=https://github.com/nexu-io/open-design/blob/main/deploy/README.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# The dialog must appear in the host X session — exactly what the container
+# lacks: no zenity, no X11 client libs, no DISPLAY, no X socket.
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=OD_FOLDER_DIALOG_PORT=7458
+# Point this at wherever you keep host-dialog.py (the repo copy is fine).
+ExecStart=/usr/bin/python3 %h/.local/share/od-folder-dialog/host-dialog.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target default.target

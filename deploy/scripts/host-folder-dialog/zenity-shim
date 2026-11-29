@@ -1,0 +1,116 @@
+#!/usr/local/bin/node
+/*
+ * zenity shim for the containerised Open Design daemon.
+ *
+ * Mounted read-only at /usr/local/bin/zenity inside the `open-design`
+ * container, so it shadows any real zenity on the container PATH. The daemon
+ * (apps/daemon/src/server.ts -> openNativeFolderDialog) calls
+ *
+ *   zenity --file-selection --directory --title=<prompt>
+ *
+ * and this shim answers in zenity's contract -- chosen path on stdout with exit
+ * 0, exit 1 for "user cancelled" (which the daemon maps to a null path), exit 2
+ * plus a stderr message for a hard failure -- while the actual GTK dialog runs
+ * on the host through host-dialog.py over loopback (network_mode: host).
+ *
+ * Install (see deploy/README.md, "Linux: the folder picker inside the
+ * container"): symlink or copy this file to /usr/local/bin/zenity in the
+ * container via a compose volume, then `chmod 755` it on the host.
+ * Override the helper port with OD_FOLDER_DIALOG_PORT.
+ */
+
+const PORT = process.env.OD_FOLDER_DIALOG_PORT || '7458';
+const endpoint = `http://127.0.0.1:${PORT}/pick`;
+
+function titleFromArgs(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--title=')) return arg.slice('--title='.length);
+    if (arg === '--title' && i + 1 < argv.length) return argv[i + 1];
+  }
+  return 'Select a folder to link';
+}
+
+function timeoutFromArgs(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const raw = arg.startsWith('--timeout=') ? arg.slice('--timeout='.length) : arg === '--timeout' ? argv[i + 1] : null;
+    const seconds = raw == null ? Number.NaN : Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return seconds;
+  }
+  return null;
+}
+
+// The container can come up before the helper's systemd --user unit at boot,
+// and a connection error here would surface as a silent no-op in the UI, so
+// wait a few seconds for it instead of failing on the first attempt.
+async function fetchWithRetry(url, init, attempts = 10, delayMs = 600) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastError = err;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const body = { title: titleFromArgs(argv) };
+  const timeout = timeoutFromArgs(argv);
+  // The daemon's own exec timeout is 120s; stay under it so a slow click still
+  // reports as a cancel rather than a killed child.
+  body.timeoutSeconds = timeout ?? 118;
+  // zenity's own --timeout is passed through (the daemon never sets it) so the
+  // dialog can be smoke-tested without a human clicking anything.
+  if (timeout != null) body.zenityTimeout = timeout;
+
+  let response;
+  try {
+    response = await fetchWithRetry(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout((body.timeoutSeconds + 5) * 1000),
+    });
+  } catch (err) {
+    process.stderr.write(
+      `folder dialog helper is not reachable on 127.0.0.1:${PORT} (${err && err.message ? err.message : err}); start it with: systemctl --user start od-folder-dialog\n`,
+    );
+    return 2;
+  }
+
+  if (!response.ok) {
+    process.stderr.write(`folder dialog helper returned HTTP ${response.status}\n`);
+    return 2;
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    process.stderr.write('folder dialog helper returned invalid JSON\n');
+    return 2;
+  }
+
+  if (typeof payload.path === 'string' && payload.path.length > 0) {
+    process.stdout.write(`${payload.path}\n`);
+    return 0;
+  }
+  if (payload.error) {
+    process.stderr.write(`${payload.error}\n`);
+    return 2;
+  }
+  return 1; // cancelled / timed out
+}
+
+main().then(
+  (code) => process.exit(code),
+  (err) => {
+    process.stderr.write(`${err && err.stack ? err.stack : err}\n`);
+    process.exit(2);
+  },
+);

@@ -205,6 +205,123 @@ without the workspace-write sandbox, which is useful when the container host
 blocks unprivileged user namespaces, but it gives the Codex process broader
 filesystem access inside the container.
 
+## Linux: the folder picker inside the container
+
+The **Choose folder** button (working directory, folder import, project location)
+asks the daemon, not the browser: the web UI POSTs `/api/dialog/open-folder` and
+the daemon opens the dialog on its own host (`openNativeFolderDialog` in
+`apps/daemon/src/server.ts` — `osascript` on macOS, `zenity` on Linux,
+PowerShell on Windows).
+
+Inside the Alpine container there is no `zenity`, no GTK/X11 client libraries,
+no `DISPLAY` and no X socket, so that call fails with `ENOENT` and the route
+answers `500 {"error":"Could not open folder picker: zenity is not installed"}`.
+The UI swallows that error for the composer picker, so the button looks inert.
+
+Two options:
+
+- **No dialog (quickest):** link folders by seeding the picker's recents, then
+  choose them under **Recent folders**. Only paths that exist *inside* the
+  container work, so bind-mount them first at the same absolute path.
+- **Keep the real dialog:** run the bundled shim, which forwards the daemon's
+  `zenity` call to a small helper in the desktop session. Nothing has to be
+  rebuilt.
+
+### Seed recent folders instead of picking
+
+Bind-mount the folder at the same absolute path the host uses (a remount under
+a different path would hand the daemon a path the UI can't show):
+
+```yaml
+# docker-compose.override.yml -> services.open-design.volumes
+      - /home/you/code:/home/you/code:rw
+```
+
+```bash
+curl -s --noproxy '*' -X PUT http://127.0.0.1:7456/api/app-config \
+  -H 'Content-Type: application/json' \
+  -d '{"recentLinkedDirs":["/home/you/code"]}'
+```
+
+The write is a partial merge over `app-config.json` in the data volume, and
+`GET /api/recent-dirs` prunes entries that no longer resolve, so it survives
+container recreation without breaking when a mount is dropped.
+
+### Keep the real dialog (Linux)
+
+The container and the desktop share host loopback under `network_mode: host`,
+so a shim named `zenity` inside the container can ask the host to show the
+dialog and hand back the path:
+
+```
+daemon (container)                                   host
+/usr/local/bin/zenity ──POST /pick──▶ host-dialog.py ──▶ zenity --file-selection
+        ◀──── path / cancel ──────      (127.0.0.1:7458, DISPLAY=:0)
+```
+
+Files live in `deploy/scripts/host-folder-dialog/`:
+
+| File | Role |
+|------|------|
+| `host-dialog.py` | host helper: `GET /health`, `POST /pick`, `POST /validate`; runs the real dialog |
+| `zenity-shim` | node shim speaking zenity's stdout/exit-code contract to the daemon |
+| `od-folder-dialog.service` | `systemd --user` unit that keeps the helper in the desktop session |
+
+**1. Put the helper on the host and start it:**
+
+```bash
+mkdir -p ~/.local/share/od-folder-dialog ~/.config ~/.local/state/od-folder-dialog
+install -m 755 deploy/scripts/host-folder-dialog/host-dialog.py \
+  ~/.local/share/od-folder-dialog/host-dialog.py
+install -m 644 deploy/scripts/host-folder-dialog/od-folder-dialog.service \
+  ~/.config/systemd/user/od-folder-dialog.service
+systemctl --user daemon-reload
+systemctl --user enable --now od-folder-dialog
+curl -s --noproxy '*' http://127.0.0.1:7458/health   # {"ok":true,"roots":[...],"port":7458}
+```
+
+Roots are the host folders that are bind-mounted into the container at the same
+path — the only ones the daemon can actually link:
+
+```json
+// ~/.config/od-folder-dialog.json
+{"port": 7458, "roots": ["/home/you/code"]}
+```
+
+**2. Mount the shim and expose the folder:**
+
+```yaml
+# docker-compose.override.yml -> services.open-design
+    volumes:
+      - ./scripts/host-folder-dialog/zenity-shim:/usr/local/bin/zenity:ro
+      - /home/you/code:/home/you/code:rw
+```
+
+`/usr/local/bin` must come before `/usr/bin` in the container `PATH` (it does by
+default; the Linux override sets an explicit `PATH`, keep `/usr/local/bin` in
+it). Restart with `docker compose up -d --no-build`.
+
+**3. Check it:**
+
+```bash
+docker exec open-design command -v zenity                 # /usr/local/bin/zenity
+docker exec open-design zenity --file-selection --directory --timeout=3
+# the dialog appears on your desktop and closes itself; exit code 1 == cancel
+tail -20 ~/.local/state/od-folder-dialog/helper.log
+```
+
+Notes:
+
+- The picker starts in the last folder you used and remembers it in
+  `~/.local/state/od-folder-dialog/last-dir`.
+- Picking a folder outside `roots` shows an error dialog and re-opens the
+  picker instead of returning a path the daemon cannot read.
+- Removing the shim mount restores stock behaviour; the daemon then reports
+  `zenity is not installed` again.
+- The desktop app and a bare-metal (non-container) install do not need any of
+  this. On a bare-metal Linux host, install `zenity` (`apt install zenity`,
+  `dnf install zenity`, `apk add zenity`) so the daemon can open the dialog.
+
 ## Manual image publish override
 
 ```bash
